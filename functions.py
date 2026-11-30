@@ -572,6 +572,15 @@ def collar_greeks(f1, f2, smile1, smile2, rho, theta_1, theta_2, D, K_put, bump=
     gamma = (V_up - 2 * V + V_down) / h**2
     return V, delta, gamma
 
+
+def collar_leg_deltas(f1, f2, smile1, smile2, rho, theta_1, theta_2, D, K_put, bump=0.01, K_call=78.0, notional=1_000_000):
+    """Separate deltas (bbl) wrt leg-1 future (f1) and leg-2 future (f2), by central finite differences."""
+    args = (smile1, smile2, rho, theta_1, theta_2, D, K_put, K_call, notional)
+    h1, h2 = bump * f1, bump * f2
+    d1 = (collar_value(f1 + h1, f2, *args) - collar_value(f1 - h1, f2, *args)) / (2 * h1)
+    d2 = (collar_value(f1, f2 + h2, *args) - collar_value(f1, f2 - h2, *args)) / (2 * h2)
+    return d1, d2
+
 def black_76_greeks(F, K, sigma, T, option_type='call'):
     """Closed-form Black-76 delta, gamma and vega per barrel (r = 0)."""
     d1 = (np.log(F / K) + 0.5 * sigma**2 * T) / (sigma * np.sqrt(T))
@@ -913,12 +922,14 @@ def add_vega(greeks, calibration, smiles_by_day, tickers, fixing_dates, n1, K_pu
 # ---------------------------------------------------------------------------
 def backtest_delta_vega(greeks, df, smiles_by_day, futures_prices, contract, hedge_options,
                         neutralize=('vega',), half_spread_opt=0.12, half_spread_fut=0.03,
-                        band=0.0, roll_band=0.10, max_option_position=3e6):
+                        band=0.0, roll_band=0.10, max_option_position=3e6,
+                        K_put=None, K_call=78.0):
     """Daily hedge of the collar: futures for the delta, listed options for the vega (and the gamma).
 
-    hedge_options : list of options, each ('Put', 45.0) / ('Call', 80.0) (fixed) or 'atm' (a call on the
+    hedge_options : list of options, each ('Put', 45.0) / ('Call', 80.0) (fixed), 'atm' (a call on the
                     contract whose strike is the round strike, multiple of 5, closest to the futures price,
-                    kept while |ln(K/F)| <= roll_band); the string 'atm' alone means [ 'atm' ].
+                    kept while |ln(K/F)| <= roll_band), or 'auto' (round Call closest to K_call when collar
+                    vega < 0 and round Put closest to K_put when collar vega >= 0); a string alone means [s].
     neutralize    : greeks set to zero with the options, one option per greek:
                     ('vega',) with one option, ('gamma', 'vega') with two options (2x2 linear system),
                     () for a delta-only hedge.
@@ -930,7 +941,7 @@ def backtest_delta_vega(greeks, df, smiles_by_day, futures_prices, contract, hed
                     'residual_vega', 'residual_gamma').
     The option greeks use the smile volatility at the option strike (Black-76), as in functions.py.
     """
-    slots = ['atm'] if hedge_options == 'atm' else list(hedge_options)
+    slots = [hedge_options] if isinstance(hedge_options, str) else list(hedge_options)
     if len(slots) != len(neutralize):
         raise ValueError("One hedging option per neutralised greek.")
     days = greeks.index
@@ -976,12 +987,25 @@ def backtest_delta_vega(greeks, df, smiles_by_day, futures_prices, contract, hed
         if listed.empty:
             listed = quotes[quotes['option_type'] == 'Call']
         targets = []
-        fixed_strikes = {spec[1] for spec in slots if spec != 'atm'}
+        fixed_strikes = {spec[1] for spec in slots if not isinstance(spec, str)}
         # a call and a put with the same strike have the same gamma and vega: avoid a singular system
         candidates = listed[~listed['strike'].isin(fixed_strikes)]
         if candidates.empty:
             candidates = listed
         for j, spec in enumerate(slots):
+            if spec == 'auto':
+                opt_type, K_tgt = ('Call', K_call) if greeks.at[day, 'vega'] < 0 else ('Put', K_put)
+                auto_list = quotes[(quotes['option_type'] == opt_type) & (quotes['strike'] % 5 == 0)].dropna(subset=['settlement_price'])
+                if auto_list.empty:
+                    auto_list = quotes[quotes['option_type'] == opt_type].dropna(subset=['settlement_price'])
+                if auto_list.empty:
+                    auto_list = quotes[quotes['option_type'] == opt_type]
+                cur = held[j]
+                if cur is not None and cur[0] == opt_type and cur[1] in auto_list['strike'].values:
+                    targets.append(cur)
+                else:
+                    targets.append((opt_type, float(auto_list['strike'].iloc[(auto_list['strike'] - K_tgt).abs().argmin()])))
+                continue
             if spec != 'atm':
                 targets.append(spec)
                 continue
@@ -1124,6 +1148,149 @@ def backtest_delta(greeks, df, smiles_by_day, futures_prices, contract,
     return pd.DataFrame(rows).set_index('date')
 
 
+def backtest_static_collar(greeks, df, smiles_by_day, futures_prices, contract,
+                           K_put, K_call=78.0, hedge_ratio=1.0, notional=1_000_000,
+                           half_spread_opt=0.12, half_spread_fut=0.03, band_fut=0.0,
+                           tickers=None):
+    """Static listed-collar hedge (Short listed Put + Long listed Call) + daily Delta hedge in futures.
+
+    Replicates the OTC Asian collar leg-by-leg using the listed round-strike Put closest to `K_put`
+    and listed round-strike Call closest to `K_call` on `contract`. Option positions are opened once
+    on day 0 and never rebalanced afterwards.
+    - If `tickers` is None (or `delta_1`/`delta_2` absent from `greeks`), neutralizes the parallel
+      residual Delta with front-month futures `contract` only.
+    - If `tickers=(front, next)` and `delta_1`, `delta_2` are in `greeks`, neutralizes leg-1 Delta
+      (plus listed options Delta) with `tickers[0]` and leg-2 Delta separately with `tickers[1]`.
+    """
+    days = greeks.index
+    data_by_day = dict(tuple(df[df['date'].isin(days)].groupby('date')))
+    two_legs = (
+        tickers is not None
+        and len(tickers) == 2
+        and 'delta_1' in greeks.columns
+        and 'delta_2' in greeks.columns
+    )
+    leg1 = tickers[0] if two_legs else contract
+    leg2 = tickers[1] if two_legs else None
+
+    # Pick nearest listed round strikes on day 0
+    q0 = data_by_day[days[0]]
+    q0 = q0[q0['underlying_ticker'] == leg1]
+
+    def nearest_strike(opt_type, K_tgt):
+        sub = q0[(q0['option_type'] == opt_type) & (q0['strike'] % 5 == 0)].dropna(subset=['settlement_price'])
+        if sub.empty:
+            sub = q0[q0['option_type'] == opt_type].dropna(subset=['settlement_price'])
+        if sub.empty:
+            sub = q0[q0['option_type'] == opt_type]
+        return float(sub['strike'].iloc[(sub['strike'] - K_tgt).abs().argmin()])
+
+    put_opt = ('Put', nearest_strike('Put', K_put))
+    call_opt = ('Call', nearest_strike('Call', K_call))
+    n_put = -hedge_ratio * notional    # short listed put offsets long OTC Asian put
+    n_call = +hedge_ratio * notional   # long listed call offsets short OTC Asian call
+
+    q1, q2, cash = 0.0, 0.0, 0.0
+    prev_day = prev_F1 = prev_F2 = prev_r = prev_p = prev_c = None
+    rows = []
+
+    for i, day in enumerate(days):
+        day_data = data_by_day[day]
+        quotes1 = day_data[day_data['underlying_ticker'] == leg1]
+        smile = smiles_by_day[day][leg1]
+        F1 = float(futures_prices.at[day, leg1])
+        T = quotes1['time_to_expiry_days'].iloc[0] / 365.0
+        half_fut1 = (quotes1['underlying_ask'].iloc[0] - quotes1['underlying_bid'].iloc[0]) / 2.0
+        if np.isnan(half_fut1) or half_fut1 < 0:
+            half_fut1 = half_spread_fut
+
+        F2 = half_fut2 = 0.0
+        if two_legs:
+            F2 = float(futures_prices.at[day, leg2])
+            quotes2 = day_data[day_data['underlying_ticker'] == leg2]
+            half_fut2 = (
+                (quotes2['underlying_ask'].iloc[0] - quotes2['underlying_bid'].iloc[0]) / 2.0
+                if not quotes2.empty else np.nan
+            )
+            if np.isnan(half_fut2) or half_fut2 < 0:
+                half_fut2 = half_spread_fut
+
+        def quote(option):
+            q = option_quote(day_data, leg1, *option)
+            if q is None or not np.isfinite(q[0]):
+                return float(black_76(F1, option[1], read_vol(smile, option[1]), 0, T, option[0].lower())), half_spread_opt
+            prix, half, _ = q
+            return prix, (half_spread_opt if np.isnan(half) else half)
+
+        p_price, p_hs = quote(put_opt)
+        c_price, c_hs = quote(call_opt)
+
+        # 1. P&L from yesterday's positions
+        pnl_collar = pnl_opt = pnl_fut = interest = 0.0
+        if i > 0:
+            pnl_collar = float(greeks.at[day, 'value'] - greeks.at[prev_day, 'value'])
+            pnl_opt = n_put * (p_price - prev_p) + n_call * (c_price - prev_c)
+            pnl_fut = q1 * (F1 - prev_F1) + (q2 * (F2 - prev_F2) if two_legs else 0.0)
+            interest = cash * prev_r * (day - prev_day).days / 365.0
+
+        # 2. Option cost paid ONLY on day 0 when opening the static listed collar
+        opt_cost = (abs(n_put) * p_hs + abs(n_call) * c_hs) if i == 0 else 0.0
+
+        # 3. Residual Delta neutralized with 1 future (leg1) or 2 futures (leg1 & leg2 separately)
+        d_put, g_put, _ = black_76_greeks(F1, put_opt[1], read_vol(smile, put_opt[1]), T, 'put')
+        d_call, g_call, _ = black_76_greeks(F1, call_opt[1], read_vol(smile, call_opt[1]), T, 'call')
+        opt_delta = n_put * d_put + n_call * d_call
+
+        if two_legs:
+            q1_tgt = -(float(greeks.at[day, 'delta_1']) + opt_delta)
+            q2_tgt = -float(greeks.at[day, 'delta_2'])
+        else:
+            q1_tgt = -(float(greeks.at[day, 'delta']) + opt_delta)
+            q2_tgt = 0.0
+
+        if i == 0:
+            rebal1, new_q1 = True, q1_tgt
+            rebal2, new_q2 = two_legs, q2_tgt
+        else:
+            rebal1 = abs(q1_tgt - q1) > band_fut * abs(q1_tgt)
+            new_q1 = q1_tgt if rebal1 else q1
+            if two_legs:
+                rebal2 = abs(q2_tgt - q2) > band_fut * abs(q2_tgt)
+                new_q2 = q2_tgt if rebal2 else q2
+            else:
+                rebal2, new_q2 = False, 0.0
+
+        cost = opt_cost + abs(new_q1 - q1) * half_fut1 + (abs(new_q2 - q2) * half_fut2 if two_legs else 0.0)
+        cash += pnl_opt + pnl_fut + interest - cost
+
+        rows.append({
+            'date': day,
+            'collar': float(greeks.at[day, 'value']),
+            'cash': cash,
+            'portfolio': float(greeks.at[day, 'value']) + cash,
+            'pnl': pnl_collar + pnl_opt + pnl_fut + interest - cost,
+            'pnl_collar': pnl_collar,
+            'pnl_options': pnl_opt,
+            'pnl_futures': pnl_fut,
+            'interest': interest,
+            'cost': cost,
+            'option': f"Put {put_opt[1]:g} + Call {call_opt[1]:g}",
+            'n_options': n_put,
+            'n_options_2': n_call,
+            'q_futures': new_q1,
+            'q_futures_2': new_q2,
+            'futures_traded': bool((rebal1 and (new_q1 != q1)) or (rebal2 and (new_q2 != q2))),
+            'options_traded': (i == 0),
+            'residual_gamma': float(greeks.at[day, 'gamma']) + n_put * g_put + n_call * g_call,
+        })
+
+        q1, q2 = new_q1, new_q2
+        prev_day, prev_F1, prev_F2, prev_p, prev_c = day, F1, F2, p_price, c_price
+        prev_r = float(day_data['sofr_rate'].iloc[0]) / 100.0
+
+    return pd.DataFrame(rows).set_index('date')
+
+
 def run_strategy(strategy, greeks, df, smiles_by_day, futures_prices, contract,
                  band=0.0, hedge_option=('Put', 45.0), hedge_options=None,
                  half_spread_opt=0.12, half_spread_fut=0.03,
@@ -1133,11 +1300,22 @@ def run_strategy(strategy, greeks, df, smiles_by_day, futures_prices, contract,
     Parameters
     ----------
     strategy : str
-        `'delta'`, `'delta_gamma'`, `'delta_vega'`, or `'delta_gamma_vega'`.
+        `'unhedged'`, `'delta'`, `'delta_gamma'`, `'delta_vega'`,
+        `'delta_gamma_vega'`, or `'static_collar'`.
     band : float
         Relative rebalancing band (e.g. `0.0`, `0.05`, `0.10`).
     """
     name = strategy.lower().strip()
+
+    if name == 'unhedged':
+        v = greeks['value'].astype(float)
+        pnl = v.diff().fillna(0.0)
+        return pd.DataFrame({
+            'collar': v, 'cash': 0.0, 'portfolio': v, 'pnl': pnl,
+            'pnl_collar': pnl, 'pnl_options': 0.0, 'pnl_futures': 0.0,
+            'interest': 0.0, 'cost': 0.0, 'option': 'none', 'n_options': 0.0,
+            'q_futures': 0.0, 'futures_traded': False, 'options_traded': False,
+        }, index=greeks.index)
 
     if name in ('delta', 'delta_only'):
         return backtest_delta(
@@ -1163,7 +1341,7 @@ def run_strategy(strategy, greeks, df, smiles_by_day, futures_prices, contract,
             neutralize=kwargs.pop('neutralize', ('vega',)),
             half_spread_opt=half_spread_opt,
             half_spread_fut=half_spread_fut,
-            band=band, **kwargs,
+            band=band, K_put=K_put, K_call=K_call, **kwargs,
         )
 
     if name in ('delta_gamma_vega', 'gamma_vega'):
@@ -1174,27 +1352,41 @@ def run_strategy(strategy, greeks, df, smiles_by_day, futures_prices, contract,
             neutralize=kwargs.pop('neutralize', ('gamma', 'vega')),
             half_spread_opt=half_spread_opt,
             half_spread_fut=half_spread_fut,
-            band=band, **kwargs,
+            band=band, K_put=K_put, K_call=K_call, **kwargs,
+        )
+
+    if name in ('static_collar', 'static_collar_2f'):
+        return backtest_static_collar(
+            greeks, df, smiles_by_day, futures_prices, contract,
+            K_put=K_put, K_call=K_call,
+            hedge_ratio=kwargs.pop('hedge_ratio', 1.0),
+            half_spread_opt=half_spread_opt,
+            half_spread_fut=half_spread_fut,
+            band_fut=band,
+            tickers=kwargs.pop('tickers', None) if name == 'static_collar_2f' else None,
+            **kwargs,
         )
 
     raise ValueError(
         f"Unknown strategy '{strategy}'. Choose from: "
-        "'delta', 'delta_gamma', 'delta_vega', 'delta_gamma_vega'."
+        "'unhedged', 'delta', 'delta_gamma', 'delta_vega', 'delta_gamma_vega', "
+        "'static_collar', 'static_collar_2f'."
     )
 
 
 def run_all_strategies(greeks, df, smiles_by_day, futures_prices, contract,
                        hedge_option=('Put', 45.0), half_spread_opt=0.12,
                        half_spread_fut=0.03, K_put=None, K_call=78.0,
-                       bands=(0.0, 0.05, 0.10), strategies=None):
+                       bands=(0.0, 0.05, 0.10), strategies=None, tickers=None):
     """Run all hedging strategies simultaneously and return `(results, summary)`.
 
-    If `strategies` is None, runs Delta, Delta-Gamma (fixed option and auto), and — when
-    `'vega'` is present in `greeks` — Delta-Vega and Delta-Gamma-Vega across `bands`.
+    If `strategies` is None, runs Unhedged, Delta, Delta-Gamma (fixed & auto),
+    Delta-Vega (fixed, auto & ATM), Delta-Gamma-Vega, Static Listed Collar + 1-leg Delta,
+    and (when `tickers` and `delta_1`/`delta_2` are provided) Static Listed Collar + 2-leg Delta.
     """
     if strategies is None:
         opt_label = f"{hedge_option[0]} {hedge_option[1]:g}" if isinstance(hedge_option, tuple) else str(hedge_option)
-        strategies = {}
+        strategies = {'Unhedged': dict(strategy='unhedged')}
         for b in bands:
             strategies[f'Delta, band {b:.0%}'] = dict(strategy='delta', band=b)
         for b in bands:
@@ -1211,12 +1403,23 @@ def run_all_strategies(greeks, df, smiles_by_day, futures_prices, contract,
                 strategies[f'Delta-Vega {opt_label}, band {b:.0%}'] = dict(
                     strategy='delta_vega', hedge_options=[hedge_option], band=b
                 )
+            if K_put is not None:
+                for b in bands:
+                    strategies[f'Delta-Vega auto, band {b:.0%}'] = dict(
+                        strategy='delta_vega', hedge_options='auto', band=b
+                    )
             strategies['Delta-Vega ATM, band 10%'] = dict(
                 strategy='delta_vega', hedge_options='atm', band=0.10
             )
             strategies[f'Delta-Gamma-Vega ({opt_label} + ATM), band 10%'] = dict(
                 strategy='delta_gamma_vega', hedge_options=[hedge_option, 'atm'], band=0.10
             )
+        if K_put is not None:
+            strategies['Static Collar + Delta'] = dict(strategy='static_collar', hedge_ratio=1.0, band=0.0)
+            if tickers is not None and 'delta_1' in greeks.columns and 'delta_2' in greeks.columns:
+                strategies['Static Collar + 2-Leg Delta'] = dict(
+                    strategy='static_collar_2f', hedge_ratio=1.0, band=0.0, tickers=tickers
+                )
 
     results = {}
     rows = {}
@@ -1379,7 +1582,7 @@ def run_all_datasets(df, datasets, bands=(0.0, 0.05, 0.10), call_moneyness=1.27,
 
         cal = pd.DataFrame(cal_rows).set_index('date')
 
-        # Daily Greeks (delta, gamma, vega)
+        # Daily Greeks (delta, delta_1, delta_2, gamma, vega)
         g_rows = []
         for day in cal.index:
             sm = smiles_by_day[day]
@@ -1389,7 +1592,12 @@ def run_all_datasets(df, datasets, bands=(0.0, 0.05, 0.10), call_moneyness=1.27,
                 cal.at[day, 'rho'], th1, th2, cal.at[day, 'D'], K_put_0,
                 bump=bump, K_call=K_call, notional=notional,
             )
-            g_rows.append({'date': day, 'value': V, 'delta': d_c, 'gamma': g_c})
+            d1_c, d2_c = collar_leg_deltas(
+                cal.at[day, 'f1'], cal.at[day, 'f2'], sm[tickers[0]], sm[tickers[1]],
+                cal.at[day, 'rho'], th1, th2, cal.at[day, 'D'], K_put_0,
+                bump=bump, K_call=K_call, notional=notional,
+            )
+            g_rows.append({'date': day, 'value': V, 'delta': d_c, 'delta_1': d1_c, 'delta_2': d2_c, 'gamma': g_c})
         greeks_ds = pd.DataFrame(g_rows).set_index('date')
         greeks_ds = add_vega(
             greeks_ds, cal, smiles_by_day, tickers, fixing_dates, n1_s,
@@ -1414,7 +1622,7 @@ def run_all_datasets(df, datasets, bands=(0.0, 0.05, 0.10), call_moneyness=1.27,
             hs_fut = 0.03
 
         # Portable strategy labels so columns align cleanly across datasets
-        strat_specs = {}
+        strat_specs = {'Unhedged': dict(strategy='unhedged')}
         for b in bands:
             strat_specs[f'Delta, band {b:.0%}'] = dict(strategy='delta', band=b)
         for b in bands:
@@ -1423,8 +1631,12 @@ def run_all_datasets(df, datasets, bands=(0.0, 0.05, 0.10), call_moneyness=1.27,
             strat_specs[f'Delta-Gamma auto, band {b:.0%}'] = dict(strategy='delta_gamma', hedge_option='auto', band=b)
         for b in bands:
             strat_specs[f'Delta-Vega Put, band {b:.0%}'] = dict(strategy='delta_vega', hedge_options=[hedge_opt], band=b)
+        for b in bands:
+            strat_specs[f'Delta-Vega auto, band {b:.0%}'] = dict(strategy='delta_vega', hedge_options='auto', band=b)
         strat_specs['Delta-Vega ATM, band 10%'] = dict(strategy='delta_vega', hedge_options='atm', band=0.10)
         strat_specs['Delta-Gamma-Vega, band 10%'] = dict(strategy='delta_gamma_vega', hedge_options=[hedge_opt, 'atm'], band=0.10)
+        strat_specs['Static Collar + Delta'] = dict(strategy='static_collar', hedge_ratio=1.0, band=0.0)
+        strat_specs['Static Collar + 2-Leg Delta'] = dict(strategy='static_collar_2f', hedge_ratio=1.0, band=0.0, tickers=tickers)
 
         res, summ = run_all_strategies(
             greeks_ds, sub, smiles_by_day, futures_prices, tickers[0],
@@ -1454,20 +1666,26 @@ def run_all_datasets(df, datasets, bands=(0.0, 0.05, 0.10), call_moneyness=1.27,
     summary_long = pd.DataFrame(all_rows)
     mse_table = summary_long.pivot(index='strategy', columns='dataset', values='mean P&L^2 ($^2)').loc[strategy_order, dataset_names]
     rms_table = summary_long.pivot(index='strategy', columns='dataset', values='RMS daily P&L ($)').loc[strategy_order, dataset_names]
+    worst_table = summary_long.pivot(index='strategy', columns='dataset', values='worst day ($)').loc[strategy_order, dataset_names]
     cost_table = summary_long.pivot(index='strategy', columns='dataset', values='total costs ($)').loc[strategy_order, dataset_names]
+    final_portfolio_table = summary_long.pivot(index='strategy', columns='dataset', values='final portfolio ($)').loc[strategy_order, dataset_names]
 
     ranks = mse_table.rank(axis=0, method='average')
     rank_table = pd.DataFrame({
         'avg_rank': ranks.mean(axis=1),
         'mean_RMS ($)': rms_table.mean(axis=1),
+        'mean_worst_day ($)': worst_table.mean(axis=1),
         'mean_costs ($)': cost_table.mean(axis=1),
     }).sort_values('avg_rank')
 
     return {
         'info': pd.DataFrame(info_rows).set_index('dataset'),
+        'summary': summary_long,
         'mse_table': mse_table,
         'rms_table': rms_table,
+        'worst_table': worst_table,
         'cost_table': cost_table,
+        'final_portfolio_table': final_portfolio_table,
         'rank_table': rank_table,
         'results': all_results,
     }
