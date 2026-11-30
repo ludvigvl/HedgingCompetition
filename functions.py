@@ -1027,3 +1027,64 @@ def backtest_delta_vega(greeks, df, smiles_by_day, futures_prices, contract, hed
         prev_r = day_data['sofr_rate'].iloc[0] / 100
 
     return pd.DataFrame(rows).set_index('date')
+
+
+def resample_blocks(df, required_tickers, rng, block_size=10):
+    days = list(df.groupby("date", sort=True))
+    target_dates = [date for date, _ in days]
+    n_days = len(days)
+
+    if not 1 <= block_size <= n_days:
+        raise ValueError("block_size måste vara mellan 1 och antalet handelsdagar.")
+
+    required_tickers = set(required_tickers)
+    prices = df.loc[
+        df["underlying_ticker"].isin(required_tickers)
+        & df["underlying_settlement"].notna()
+    ]
+
+    coverage = prices.groupby("date")["underlying_ticker"].nunique()
+    valid_dates = set(coverage[coverage.eq(len(required_tickers))].index)
+
+    # Ett block är giltigt om alla valda tickers har settlement varje dag.
+    valid_starts = [
+        start
+        for start in range(n_days - block_size + 1)
+        if all(date in valid_dates for date in target_dates[start:start + block_size])
+    ]
+
+    if not valid_starts:
+        raise ValueError("Inga hela block med settlement för alla valda tickers.")
+
+    n_blocks = (n_days + block_size - 1) // block_size
+
+    # Uniform sampling
+    starts = rng.choice(valid_starts, size=n_blocks, replace=True)
+
+    sampled_days = []
+    for block_id, start in enumerate(starts):
+        for offset, (source_date, day) in enumerate(days[start:start + block_size]):
+            step = block_id * block_size + offset
+            if step >= n_days:
+                break
+
+            sampled_days.append(
+                day.assign(
+                    source_date=source_date,
+                    date=target_dates[step],
+                    block_id=block_id,
+                    step=step,
+                )
+            )
+
+    return pd.concat(sampled_days, ignore_index=True)
+
+def block_size_scenarios(df, contracts, rng, block_sizes):
+    scenarios = {}
+    for block_size in block_sizes:
+        scenario_df = resample_blocks(df, contracts, rng, block_size=block_size)
+        #run each strategy here and store the results
+        #todo: implement strategy functions and store results in scenario_df
+        #temporarily just store the resampled data for now
+        scenarios[block_size] = scenario_df
+    return scenarios
