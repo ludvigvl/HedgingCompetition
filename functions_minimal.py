@@ -1454,25 +1454,25 @@ def backtest_minimum_variance(
                     option_prices[i] = marks.at[day, 'mark']
                     option_half_spreads[i] = marks.at[day, 'half_spread']
                     option_eligible[i] = day < close_by
-            
+
                 # NEW: Black-76 fallback for a missing mark on an open position
                 if (
                     not np.isfinite(option_prices[i])
                     and previous_extended_position[2 + i] != 0
                 ):
                     ticker, option_type, strike, fallback_spread = option_specs[i]
-            
+
                     leg = contracts.index(ticker)
                     F = futures_today[leg]
-            
+
                     expiry = close_by + pd.offsets.BDay(1)
                     T = (expiry - day).days / 365.0
-            
+
                     if pricing == "mc":
                         smile = last_smiles[leg]
                     else:
                         smile = smiles_by_day[day].get(ticker)
-            
+
                     if (
                         smile is not None
                         and np.isfinite(F)
@@ -1480,7 +1480,7 @@ def backtest_minimum_variance(
                         and T > 0
                     ):
                         sigma = read_vol(smile, strike)
-            
+
                         if np.isfinite(sigma) and sigma > 0:
                             option_prices[i] = black_76(
                                 F,
@@ -1490,7 +1490,7 @@ def backtest_minimum_variance(
                                 T,
                                 option_type.lower(),
                             )
-            
+
                             option_half_spreads[i] = fallback_spread
 #
             instrument_marks = np.r_[futures_today, option_prices]
@@ -1692,6 +1692,16 @@ def run_all_strategies(greeks, df, smiles_by_day, futures_prices, contract,
                     )
             strategies['Delta-Vega ATM, band 10%'] = dict(
                 strategy='delta_vega', hedge_options='atm', band=0.10
+            )
+            # Celestin: delta-vega hedge using a fixed call
+            call_strike = 5.0 * round(K_call / 5.0)
+            
+            strategies['Delta-Vega Call, band 10%'] = dict(
+                strategy='delta_vega',
+                hedge_options=[('Call', call_strike)],
+                neutralize=('vega',),
+                band=0.10,
+                max_option_position=3_000_000,
             )
             strategies[f'Delta-Gamma-Vega ({opt_label} + ATM), band 10%'] = dict(
                 strategy='delta_gamma_vega', hedge_options=[hedge_option, 'atm'], band=0.10
@@ -1902,6 +1912,32 @@ def run_all_datasets(df, datasets, bands=(0.0, 0.05, 0.10), call_moneyness=1.27,
             puts = front_q[front_q['option_type'] == 'Put']['strike'].dropna().unique()
         put_strike = float(puts[np.argmin(np.abs(puts - K_put_0))])
         hedge_opt = ('Put', put_strike)
+        # Select a listed call close to the collar call strike.
+        # Only use information available at inception.
+        front_initial = front_q[
+            front_q['date'] == inception_day
+        ]
+
+        calls = front_initial[
+            (front_initial['option_type'] == 'Call')
+            & (front_initial['strike'] % 5 == 0)
+        ]['strike'].dropna().unique()
+
+        if len(calls) == 0:
+            calls = front_initial[
+                front_initial['option_type'] == 'Call'
+            ]['strike'].dropna().unique()
+
+        if len(calls) == 0:
+            raise ValueError(
+                f"No listed hedge calls for dataset '{name}'."
+            )
+
+        call_strike = float(
+            calls[np.argmin(np.abs(calls - K_call))]
+        )
+
+        hedge_call = ('Call', call_strike)
 
         pq = front_q[(front_q['option_type'] == 'Put') & (front_q['strike'] == put_strike)].dropna(subset=['option_bid', 'option_ask'])
         hs_opt = float(((pq['option_ask'] - pq['option_bid']) / 2).median()) if not pq.empty else 0.12
@@ -1913,23 +1949,89 @@ def run_all_datasets(df, datasets, bands=(0.0, 0.05, 0.10), call_moneyness=1.27,
             hs_fut = 0.03
 
         # Portable strategy labels so columns align cleanly across datasets
-        strat_specs = {'Unhedged': dict(strategy='unhedged')}
-        for b in bands:
-            strat_specs[f'Delta, band {b:.0%}'] = dict(strategy='delta', band=b)
-        for b in bands:
-            strat_specs[f'Delta-Gamma Put, band {b:.0%}'] = dict(strategy='delta_gamma', hedge_option=hedge_opt, band=b)
-        for b in bands:
-            strat_specs[f'Delta-Gamma auto, band {b:.0%}'] = dict(strategy='delta_gamma', hedge_option='auto', band=b)
-        for b in bands:
-            strat_specs[f'Delta-Vega Put, band {b:.0%}'] = dict(strategy='delta_vega', hedge_options=[hedge_opt], band=b)
-        for b in bands:
-            strat_specs[f'Delta-Vega auto, band {b:.0%}'] = dict(strategy='delta_vega', hedge_options='auto', band=b)
-        strat_specs['Delta-Vega ATM, band 10%'] = dict(strategy='delta_vega', hedge_options='atm', band=0.10)
-        strat_specs['Delta-Gamma-Vega, band 10%'] = dict(strategy='delta_gamma_vega', hedge_options=[hedge_opt, 'atm'], band=0.10)
-        strat_specs['Static Collar + Delta'] = dict(strategy='static_collar', hedge_ratio=1.0, band=0.0)
-        strat_specs['Static Collar + 2-Leg Delta'] = dict(strategy='static_collar_2f', hedge_ratio=1.0, band=0.0, tickers=tickers)
+        # Portable strategy labels across all datasets
+        strat_specs = {
+            'Unhedged': dict(strategy='unhedged')
+        }
 
-        # Use the same dataset dates and fixing schedule as the existing strategies.
+        for b in bands:
+        
+            # Adele: delta hedge
+            strat_specs[f'Delta, band {b:.0%}'] = dict(
+                strategy='delta',
+                band=b,
+            )
+
+            # Celestin: fixed put delta-gamma hedge
+            strat_specs[f'Delta-Gamma Put, band {b:.0%}'] = dict(
+                strategy='delta_gamma',
+                hedge_option=hedge_opt,
+                band=b,
+            )
+
+            # Celestin: automatic delta-gamma hedge
+            strat_specs[f'Delta-Gamma auto, band {b:.0%}'] = dict(
+                strategy='delta_gamma',
+                hedge_option='auto',
+                band=b,
+            )
+
+            # Celestin: fixed put delta-vega hedge
+            strat_specs[f'Delta-Vega Put, band {b:.0%}'] = dict(
+                strategy='delta_vega',
+                hedge_options=[hedge_opt],
+                neutralize=('vega',),
+                band=b,
+            )
+
+            # Automatic delta-vega hedge
+            strat_specs[f'Delta-Vega auto, band {b:.0%}'] = dict(
+                strategy='delta_vega',
+                hedge_options='auto',
+                neutralize=('vega',),
+                band=b,
+            )
+
+        # Celestin: ATM call delta-vega hedge
+        strat_specs['Delta-Vega ATM, band 10%'] = dict(
+            strategy='delta_vega',
+            hedge_options='atm',
+            neutralize=('vega',),
+            band=0.10,
+        )
+
+        # Celestin: fixed call delta-vega hedge
+        strat_specs['Delta-Vega Call, band 10%'] = dict(
+            strategy='delta_vega',
+            hedge_options=[hedge_call],
+            neutralize=('vega',),
+            band=0.10,
+            max_option_position=3_000_000,
+        )
+
+        # Celestin: simultaneous gamma and vega hedging
+        strat_specs['Delta-Gamma-Vega, band 10%'] = dict(
+            strategy='delta_gamma_vega',
+            hedge_options=[hedge_opt, 'atm'],
+            neutralize=('gamma', 'vega'),
+            band=0.10,
+            max_option_position=3_000_000,
+        )
+
+        # Static collar strategies
+        strat_specs['Static Collar + Delta'] = dict(
+            strategy='static_collar',
+            hedge_ratio=1.0,
+            band=0.0,
+        )
+
+        strat_specs['Static Collar + 2-Leg Delta'] = dict(
+            strategy='static_collar_2f',
+            hedge_ratio=1.0,
+            band=0.0,
+            tickers=tickers,
+        )
+                # Use the same dataset dates and fixing schedule as the existing strategies.
         minvar_args = dict(tickers=tickers, fixing_dates=fixing_dates,
                            n1_sched=n1_s, pricing=minvar_pricing, notional=notional)
         strat_specs['Minimum Variance'] = dict(strategy='minimum_variance', **minvar_args)
@@ -1959,6 +2061,7 @@ def run_all_datasets(df, datasets, bands=(0.0, 0.05, 0.10), call_moneyness=1.27,
             'K_call': K_call,
             'K_put': round(K_put_0, 2),
             'put_hedge': f"Put {put_strike:g}",
+            'call_hedge': f"Call {call_strike:g}",
         })
         for strat_label, row in summ.iterrows():
             all_rows.append({'dataset': name, 'strategy': strat_label, **row.to_dict()})
