@@ -1,4 +1,5 @@
-#read the parquet file
+"""Calibration, pricing, Greeks, and hedging backtest utilities for ICE Brent Asian collars."""
+
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -141,9 +142,8 @@ def get_volatility(F1,F2,Favg,K, smile_apr21, smile_may21):
     return sigma_apr, sigma_may
 
 
-# 2. Dynamic estimation of the correlation rho up to the valuation date
 def estimate_rho(data, recalibration_date):
-    """Computes the historical correlation of log-returns between April and May futures."""
+    """Compute historical log-return correlation between Apr21 and May21 futures."""
     tickers = ["COJ21 Comdty", "COK21 Comdty"]
     
     prices = (
@@ -158,14 +158,14 @@ def estimate_rho(data, recalibration_date):
     
     returns = np.log(prices / prices.shift(1)).dropna()
     
-    # Fallback to a default high correlation if historical window is too short (e.g., initial valuation day)
     if len(returns) < 2:
         return 0.99  
         
     return returns["COJ21 Comdty"].corr(returns["COK21 Comdty"])
 
-# 5. Moment-matching engine (Variances and Cross-Covariance)
-def variance_totale(sigma1, sigma2, theta_1, theta_2, f1, f2, w1, w2, n1, n2,rho):
+
+def variance_totale(sigma1, sigma2, theta_1, theta_2, f1, f2, w1, w2, n1, n2, rho):
+    """Exact variance of the two-leg arithmetic average basket."""
     var_A1 = sum((2 * (n1 - k) + 1) * (math.exp(sigma1**2 * theta_1[k-1]) - 1) for k in range(1, n1 + 1))
     var_A1 *= (f1**2 / n1**2)
 
@@ -205,16 +205,12 @@ def simulate_correlated_futures(
 
     for a in range(N):
         for b in range(N):
-            #minimum of theta[a] and theta[b]
             min_theta = min(theta[a], theta[b])
             if a < n1 and b < n1:
-            # Both fixings use Apr21
                 Sigma[a, b] = sigma1**2 * min_theta
             elif a >= n1 and b >= n1:
-            # Both fixings use May21
                 Sigma[a, b] = sigma2**2 * min_theta
             else:
-            # One fixing uses Apr21, the other May21
                 Sigma[a, b] = rho * sigma1 * sigma2 * min_theta
 
     if normal_draws is None:
@@ -783,7 +779,7 @@ def asian_mc(
     K, option_type, futures, smiles, rho, theta, legs,
     fixed_sum, n_fixings, normal_draws, D=1.0,
 ):
-    """Returnera pris och två sticky-vol-deltan, per fat."""
+    """Return antithetic MC Asian option price and sticky-vol leg deltas per barrel."""
     if option_type not in ("call", "put"):
         raise ValueError("option_type must be 'call' or 'put'.")
 
@@ -837,7 +833,7 @@ def minimum_variance_position(
     futures_changes, collar_changes, delta_target,
     active, window=60, min_obs=20,
 ):
-    """Returnera hedgepositioner i fat, antal observationer och metod."""
+    """Return rolling OLS minimum-variance hedge positions (bbl), sample size, and method."""
     active = np.asarray(active, dtype=bool)
     positions = np.zeros(2)
 
@@ -863,7 +859,7 @@ def minimum_variance_position(
     return positions, len(y), "delta_fallback"
 
 def build_hedge_option_marks(df, option_specs):
-    """Bygg dagliga marks och spreads för de valda noterade optionerna."""
+    """Build daily market marks and half-spreads for selected listed hedge options."""
     marks = {}
 
     for ticker, option_type, strike, fallback_half_spread in option_specs:
@@ -876,8 +872,8 @@ def build_hedge_option_marks(df, option_specs):
         expiries = pd.to_datetime(rows["expiration"]).dropna().dt.normalize().unique()
         if len(expiries) != 1:
             raise ValueError(
-                f"Förväntade en optionslöptid för {ticker} {option_type} {strike}, "
-                f"hittade {len(expiries)}."
+                f"Expected a single option expiry for {ticker} {option_type} {strike}, "
+                f"found {len(expiries)}."
             )
 
         expiry = pd.Timestamp(expiries[0])
@@ -903,7 +899,7 @@ def build_hedge_option_marks(df, option_specs):
             .sort_index()
         )
 
-        # Stäng senast handelsdagen före optionens förfall.
+        # Close at the latest on the trading day prior to option expiry
         close_by = expiry - pd.offsets.BDay(1)
         marks[name] = (daily_marks, close_by)
 
@@ -914,7 +910,7 @@ def residual_minvar_position(
     instrument_changes, delta_residuals, baseline, eligible,
     window=60, min_obs=20, ridge=0.1,
 ):
-    """Lägg en regulariserad minsta-varianskorrigering ovanpå delta."""
+    """Add a ridge-regularized minimum-variance correction on top of the delta hedge."""
     baseline = np.asarray(baseline, dtype=float)
     eligible = np.asarray(eligible, dtype=bool)
     target = baseline.copy()
@@ -926,7 +922,7 @@ def residual_minvar_position(
     X = X[:, eligible]
     y = np.asarray(delta_residuals, dtype=float)
 
-    # Begränsa först kalenderfönstret. Använd sedan kompletta observationer.
+    # Restrict to rolling calendar window, then keep complete observations
     X, y = X[-window:], y[-window:]
     valid = np.isfinite(X).all(axis=1) & np.isfinite(y)
     X, y = X[valid], y[valid]
@@ -2389,12 +2385,13 @@ def run_full_horizon_backtest(
 
 
 def resample_blocks(df, required_tickers, rng, block_size=10):
+    """Generate a synthetic market path via non-overlapping uniform block resampling."""
     days = list(df.groupby("date", sort=True))
     target_dates = [date for date, _ in days]
     n_days = len(days)
 
     if not 1 <= block_size <= n_days:
-        raise ValueError("block_size måste vara mellan 1 och antalet handelsdagar.")
+        raise ValueError("block_size must be between 1 and the number of trading days.")
 
     required_tickers = set(required_tickers)
     prices = df.loc[
@@ -2405,7 +2402,7 @@ def resample_blocks(df, required_tickers, rng, block_size=10):
     coverage = prices.groupby("date")["underlying_ticker"].nunique()
     valid_dates = set(coverage[coverage.eq(len(required_tickers))].index)
 
-    # Ett block är giltigt om alla valda tickers har settlement varje dag.
+    # A block is valid if all required tickers have settlement prices on every day
     valid_starts = [
         start
         for start in range(n_days - block_size + 1)
@@ -2413,11 +2410,9 @@ def resample_blocks(df, required_tickers, rng, block_size=10):
     ]
 
     if not valid_starts:
-        raise ValueError("Inga hela block med settlement för alla valda tickers.")
+        raise ValueError("No complete blocks with settlement prices for all required tickers.")
 
     n_blocks = (n_days + block_size - 1) // block_size
-
-    # Uniform sampling
     starts = rng.choice(valid_starts, size=n_blocks, replace=True)
 
     sampled_days = []
@@ -2438,12 +2433,10 @@ def resample_blocks(df, required_tickers, rng, block_size=10):
 
     return pd.concat(sampled_days, ignore_index=True)
 
+
 def block_size_scenarios(df, contracts, rng, block_sizes):
-    scenarios = {}
-    for block_size in block_sizes:
-        scenario_df = resample_blocks(df, contracts, rng, block_size=block_size)
-        #run each strategy here and store the results
-        #todo: implement strategy functions and store results in scenario_df
-        #temporarily just store the resampled data for now
-        scenarios[block_size] = scenario_df
-    return scenarios
+    """Build a dictionary of block-resampled datasets keyed by block size."""
+    return {
+        block_size: resample_blocks(df, contracts, rng, block_size=block_size)
+        for block_size in block_sizes
+    }
