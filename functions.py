@@ -460,10 +460,14 @@ def get_smile(day_data, contract, max_rel_spread=0.5, min_mid=0.05):
     if quotes.empty:
         return None
     F = quotes['underlying_settlement'].iloc[0]
+    if pd.isna(F) or not np.isfinite(F) or F <= 0:
+        return None
 
     strikes, vols = [], []
     for _, ligne in quotes.iterrows():
         bid, ask, K = ligne['option_bid'], ligne['option_ask'], ligne['strike']
+        if pd.isna(K) or not np.isfinite(K) or K <= 0:
+            continue
 
         if pd.notna(bid) and pd.notna(ask):
             prix = (bid + ask) / 2
@@ -473,7 +477,7 @@ def get_smile(day_data, contract, max_rel_spread=0.5, min_mid=0.05):
         else:
             # From June 2020 the file only has settlement prices (settlement = mid when both exist)
             prix = ligne['settlement_price']
-            if prix < min_mid:
+            if pd.isna(prix) or prix < min_mid:
                 continue
 
         # Out-of-the-money only: calls above F, puts below F
@@ -484,17 +488,22 @@ def get_smile(day_data, contract, max_rel_spread=0.5, min_mid=0.05):
         else:
             continue
 
-        T = ligne['time_to_expiry_days'] / 365
+        T_days = ligne['time_to_expiry_days']
+        if pd.isna(T_days) or not np.isfinite(T_days) or T_days <= 0:
+            continue
+        T = float(T_days) / 365.0
         vol = vol_implicite(prix_call, F, K, T)
         if 0.01 < vol < 4.9:                # drop vols stuck on the bisection bounds
-            strikes.append(K)
-            vols.append(vol)
+            strikes.append(float(K))
+            vols.append(float(vol))
 
     if len(strikes) < 3:
         return None
-    order = np.argsort(strikes)
-    strikes, vols = np.array(strikes)[order], np.array(vols)[order]
-    return {'F': F, 'strikes': strikes, 'vols': vols,
+    curve = pd.Series(vols, index=strikes).groupby(level=0).median().sort_index()
+    if len(curve) < 3:
+        return None
+    strikes, vols = curve.index.to_numpy(dtype=float), curve.to_numpy(dtype=float)
+    return {'F': float(F), 'strikes': strikes, 'vols': vols,
             'pchip': PchipInterpolator(strikes, vols, extrapolate=False)}
 
 def read_vol(smile, K):
@@ -532,6 +541,7 @@ def price_asian(K, option_type, f1, f2, smile1, smile2, rho, theta_1, theta_2, D
     valuation where `theta_1` and `theta_2` hold only the remaining future fixings (> 0) and
     `realized_sum` is the sum of already-observed fixing settlement prices out of `n_total`.
     """
+    option_type = option_type.lower()
     n1, n2 = len(theta_1), len(theta_2)
     R = n1 + n2
     N = R if n_total is None else int(n_total)
@@ -683,10 +693,15 @@ def backtest_delta_gamma(greeks, df, smiles_by_day, futures_prices, contract, he
         quotes = day_data[day_data['underlying_ticker'] == contract]
         smile = smiles_by_day[day][contract]
         F = futures_prices.at[day, contract]
-        T = quotes['time_to_expiry_days'].iloc[0] / 365
+        t_vals = quotes['time_to_expiry_days'].dropna()
+        T = float(t_vals.iloc[0]) / 365.0 if not t_vals.empty else 1.0 / 365.0
+        if not np.isfinite(T) or T <= 0:
+            T = 1.0 / 365.0
         half_fut = (quotes['underlying_ask'].iloc[0] - quotes['underlying_bid'].iloc[0]) / 2
-        if np.isnan(half_fut):
+        if pd.isna(half_fut) or not np.isfinite(float(half_fut)) or float(half_fut) < 0:
             half_fut = half_spread_fut
+        else:
+            half_fut = float(half_fut)
 
         def quote(option):
             """Price and half spread of an option; model price if the strike is not listed today."""
@@ -717,6 +732,8 @@ def backtest_delta_gamma(greeks, df, smiles_by_day, futures_prices, contract, he
                 listed = quotes[quotes['option_type'] == option_type]
             if held is not None and held[0] == option_type and held[1] in listed['strike'].values:
                 target = held                      # same gamma sign: keep the option already held
+            elif listed.empty:
+                target = (option_type, float(round(K_target / 5.0) * 5.0))
             else:
                 target = (option_type, float(listed['strike'].iloc[(listed['strike'] - K_target).abs().argmin()]))
         else:
@@ -1016,10 +1033,15 @@ def backtest_delta_vega(greeks, df, smiles_by_day, futures_prices, contract, hed
         quotes = day_data[day_data['underlying_ticker'] == contract]
         smile = smiles_by_day[day][contract]
         F = futures_prices.at[day, contract]
-        T = quotes['time_to_expiry_days'].iloc[0] / 365
+        t_vals = quotes['time_to_expiry_days'].dropna()
+        T = float(t_vals.iloc[0]) / 365.0 if not t_vals.empty else 1.0 / 365.0
+        if not np.isfinite(T) or T <= 0:
+            T = 1.0 / 365.0
         half_fut = (quotes['underlying_ask'].iloc[0] - quotes['underlying_bid'].iloc[0]) / 2
-        if np.isnan(half_fut):
+        if pd.isna(half_fut) or not np.isfinite(float(half_fut)) or float(half_fut) < 0:
             half_fut = half_spread_fut
+        else:
+            half_fut = float(half_fut)
 
         def quote(option):
             """Price and half spread of an option; model price if the strike is not listed today."""
@@ -1062,6 +1084,8 @@ def backtest_delta_vega(greeks, df, smiles_by_day, futures_prices, contract, hed
                 cur = held[j]
                 if cur is not None and cur[0] == opt_type and cur[1] in auto_list['strike'].values:
                     targets.append(cur)
+                elif auto_list.empty:
+                    targets.append((opt_type, float(round(K_tgt / 5.0) * 5.0)))
                 else:
                     targets.append((opt_type, float(auto_list['strike'].iloc[(auto_list['strike'] - K_tgt).abs().argmin()])))
                 continue
@@ -1071,6 +1095,8 @@ def backtest_delta_vega(greeks, df, smiles_by_day, futures_prices, contract, hed
             cur = held[j]
             if cur is not None and cur[1] in candidates['strike'].values and abs(np.log(cur[1] / F)) <= roll_band:
                 targets.append(cur)
+            elif candidates.empty:
+                targets.append(('Call', float(round(F / 5.0) * 5.0)))
             else:
                 targets.append(('Call', float(candidates['strike'].iloc[(candidates['strike'] - F).abs().argmin()])))
         if targets:
@@ -1165,8 +1191,10 @@ def backtest_delta(greeks, df, smiles_by_day, futures_prices, contract,
         F1 = float(futures_prices.at[day, leg1]) if (day in futures_prices.index and leg1 in futures_prices.columns) else np.nan
         half_fut1 = np.nan
         if not quotes1.empty:
-            half_fut1 = (quotes1['underlying_ask'].iloc[0] - quotes1['underlying_bid'].iloc[0]) / 2.0
-        if np.isnan(half_fut1) or half_fut1 < 0:
+            hf1 = (quotes1['underlying_ask'].iloc[0] - quotes1['underlying_bid'].iloc[0]) / 2.0
+            if pd.notna(hf1) and np.isfinite(float(hf1)) and float(hf1) >= 0:
+                half_fut1 = float(hf1)
+        if pd.isna(half_fut1):
             half_fut1 = half_spread_fut
 
         F2 = np.nan
@@ -1176,8 +1204,8 @@ def backtest_delta(greeks, df, smiles_by_day, futures_prices, contract,
             quotes2 = day_data[day_data['underlying_ticker'] == leg2]
             if not quotes2.empty:
                 hf2 = (quotes2['underlying_ask'].iloc[0] - quotes2['underlying_bid'].iloc[0]) / 2.0
-                if np.isfinite(hf2) and hf2 >= 0:
-                    half_fut2 = hf2
+                if pd.notna(hf2) and np.isfinite(float(hf2)) and float(hf2) >= 0:
+                    half_fut2 = float(hf2)
 
         # 1. P&L of the positions held since yesterday
         pnl_collar = pnl_fut = interest = 0.0
@@ -1240,7 +1268,8 @@ def backtest_delta(greeks, df, smiles_by_day, futures_prices, contract,
 
         q1, q2 = new_q1, new_q2
         prev_day, prev_F1, prev_F2 = day, F1, F2
-        prev_r = float(day_data['sofr_rate'].iloc[0]) / 100.0
+        r_val = day_data['sofr_rate'].iloc[0]
+        prev_r = 0.0 if pd.isna(r_val) else float(r_val) / 100.0
 
     return pd.DataFrame(rows).set_index('date')
 
@@ -1284,6 +1313,8 @@ def backtest_static_collar(greeks, df, smiles_by_day, futures_prices, contract,
             sub = q0[q0['option_type'] == opt_type].dropna(subset=['settlement_price'])
         if sub.empty:
             sub = q0[q0['option_type'] == opt_type]
+        if sub.empty:
+            return float(round(K_tgt / 5.0) * 5.0)
         return float(sub['strike'].iloc[(sub['strike'] - K_tgt).abs().argmin()])
 
     put_opt = ('Put', nearest_strike('Put', K_put))
@@ -1292,7 +1323,10 @@ def backtest_static_collar(greeks, df, smiles_by_day, futures_prices, contract,
     # Listed option expiry date (used when running through the fixing month)
     opt_expiry = None
     if 'expiration' in q0.columns and q0['expiration'].notna().any():
-        opt_expiry = pd.Timestamp(q0['expiration'].dropna().iloc[0]).normalize()
+        opt_expiry = pd.Timestamp(q0['expiration'].dropna().iloc[0])
+        if opt_expiry.tzinfo is not None:
+            opt_expiry = opt_expiry.tz_localize(None)
+        opt_expiry = opt_expiry.normalize()
     elif fixing_dates is not None:
         opt_expiry = futures_expiry(leg1)
 
@@ -1310,13 +1344,15 @@ def backtest_static_collar(greeks, df, smiles_by_day, futures_prices, contract,
         smile = smiles_by_day[day].get(leg1)
         F1 = float(futures_prices.at[day, leg1]) if (day in futures_prices.index and leg1 in futures_prices.columns) else np.nan
         has_leg1_quotes = (not quotes1.empty) and np.isfinite(F1)
-        T = float(quotes1['time_to_expiry_days'].iloc[0]) / 365.0 if has_leg1_quotes else 0.0
-        half_fut1 = (
-            (quotes1['underlying_ask'].iloc[0] - quotes1['underlying_bid'].iloc[0]) / 2.0
-            if has_leg1_quotes else np.nan
-        )
-        if np.isnan(half_fut1) or half_fut1 < 0:
-            half_fut1 = half_spread_fut
+        t_vals = quotes1['time_to_expiry_days'].dropna() if has_leg1_quotes else pd.Series(dtype=float)
+        T = float(t_vals.iloc[0]) / 365.0 if not t_vals.empty else 0.0
+        if not np.isfinite(T) or T < 0.0:
+            T = 0.0
+        half_fut1 = half_spread_fut
+        if has_leg1_quotes:
+            hf1 = (quotes1['underlying_ask'].iloc[0] - quotes1['underlying_bid'].iloc[0]) / 2.0
+            if pd.notna(hf1) and np.isfinite(float(hf1)) and float(hf1) >= 0:
+                half_fut1 = float(hf1)
 
         F2 = np.nan
         half_fut2 = half_spread_fut
@@ -1325,18 +1361,18 @@ def backtest_static_collar(greeks, df, smiles_by_day, futures_prices, contract,
             quotes2 = day_data[day_data['underlying_ticker'] == leg2]
             if not quotes2.empty:
                 hf2 = (quotes2['underlying_ask'].iloc[0] - quotes2['underlying_bid'].iloc[0]) / 2.0
-                if np.isfinite(hf2) and hf2 >= 0:
-                    half_fut2 = hf2
+                if pd.notna(hf2) and np.isfinite(float(hf2)) and float(hf2) >= 0:
+                    half_fut2 = float(hf2)
 
         def quote(option):
             q = option_quote(day_data, leg1, *option)
-            if q is None or not np.isfinite(q[0]):
+            if q is None or pd.isna(q[0]) or not np.isfinite(float(q[0])):
                 if smile is not None and T > 1e-6 and np.isfinite(F1):
                     return float(black_76(F1, option[1], read_vol(smile, option[1]), 0, T, option[0].lower())), half_spread_opt
                 intr = max(F1 - option[1], 0.0) if option[0].lower() == 'call' else max(option[1] - F1, 0.0)
                 return float(intr) if np.isfinite(F1) else 0.0, half_spread_opt
             prix, half, _ = q
-            return float(prix), (half_spread_opt if np.isnan(half) else float(half))
+            return float(prix), (half_spread_opt if pd.isna(half) else float(half))
 
         # Target option scale: 1.0 before fixing month; linear unwind during fixing month; 0 before expiry
         if fixing_dates is None:
@@ -1446,7 +1482,8 @@ def backtest_static_collar(greeks, df, smiles_by_day, futures_prices, contract,
         cur_n_put, cur_n_call = tgt_n_put, tgt_n_call
         q1, q2 = new_q1, new_q2
         prev_day, prev_F1, prev_F2, prev_p, prev_c = day, F1, F2, p_price, c_price
-        prev_r = float(day_data['sofr_rate'].iloc[0]) / 100.0
+        r_val = day_data['sofr_rate'].iloc[0]
+        prev_r = 0.0 if pd.isna(r_val) else float(r_val) / 100.0
 
     return pd.DataFrame(rows).set_index('date')
 
@@ -1959,7 +1996,7 @@ def run_full_horizon_backtest(
         D_t = discount_factor(day_data, day, payment_date)
 
         # Split already-observed fixings (<= day) vs remaining future fixings (> day)
-        obs_vals = [fixing_prices[k] for k, fd in enumerate(fixing_dates) if fd <= day]
+        obs_vals = [fixing_prices[k] for k, fd in enumerate(fixing_dates) if fd <= day and np.isfinite(fixing_prices[k])]
         realized_sum = float(sum(obs_vals)) if obs_vals else 0.0
         th1_rem = [float((fd - day).days / 365.0) for fd in fixing_dates[:n1_s] if fd > day]
         th2_rem = [float((fd - day).days / 365.0) for fd in fixing_dates[n1_s:] if fd > day]
