@@ -20,7 +20,7 @@ def build_fixing_schedule1(
     if fixing_dates.hasnans or fixing_dates.has_duplicates:
         raise ValueError("Fixing dates must be valid and unique.")
 
-    pre_expiry_fixings = fixing_dates[fixing_dates < front_expiry]
+    pre_expiry_fixings = fixing_dates[fixing_dates <= front_expiry]
     if len(pre_expiry_fixings) < 2:
         raise ValueError("Annex B requires at least two fixings before expiry.")
 
@@ -442,7 +442,7 @@ def build_fixing_schedule(year, month, front_contract):
     fixing_dates = pd.bdate_range(start, start + pd.offsets.MonthEnd(0))
 
     # The front contract fixes up to and including the second-to-last fixing day before its expiry
-    before_expiry = fixing_dates[fixing_dates < futures_expiry(front_contract)]
+    before_expiry = fixing_dates[fixing_dates <= futures_expiry(front_contract)]
     last_front_fixing = before_expiry[-2]
 
     n1 = int((fixing_dates <= last_front_fixing).sum())
@@ -1488,6 +1488,246 @@ def backtest_static_collar(greeks, df, smiles_by_day, futures_prices, contract,
     return pd.DataFrame(rows).set_index('date')
 
 
+def backtest_minimum_variance(
+    greeks, df, smiles_by_day, futures_prices, contract, *,
+    tickers, fixing_dates, n1_sched, residual=False, option_specs=None,
+    pricing='mc', K_call=78.0, notional=1_000_000,
+):
+    """Run rolling Minimum-Variance or Regularized Residual Minimum-Variance hedging.
+
+    Parameters
+    ----------
+    pricing : {'mc', 'shared'}
+        - `'mc'`: uses antithetic bivariate lognormal Monte Carlo valuation and pathwise leg deltas.
+        - `'shared'`: uses the common `greeks` table (value and leg deltas) for direct comparison.
+    residual : bool
+        If False, hedges with the two futures legs via rolling OLS (`minimum_variance_position`).
+        If True, adds a ridge-regularized minimum-variance overlay on delta residuals using both
+        futures and listed option(s) (`residual_minvar_position`).
+    """
+    contracts = list(tickers)
+    if len(contracts) != 2 or contracts[0] != contract:
+        raise ValueError("Provide tickers=(front, next), with front=contract.")
+    if pricing not in ('mc', 'shared'):
+        raise ValueError("pricing must be 'mc' or 'shared'.")
+    if not residual and option_specs:
+        raise ValueError("option_specs only applies to residual_minvar.")
+
+    days = pd.DatetimeIndex(greeks.index)
+    fixing_dates = pd.DatetimeIndex(fixing_dates)
+    if days.empty or days.has_duplicates or not days.is_monotonic_increasing:
+        raise ValueError("Test dates must be nonempty, unique and sorted.")
+    if not 0 <= n1_sched <= len(fixing_dates) or fixing_dates.empty:
+        raise ValueError("Invalid fixing schedule or number of front-leg fixings.")
+    if days[-1] > fixing_dates[-1]:
+        raise ValueError("Test dates extend beyond the last fixing.")
+    if pricing == 'mc' and days[0] >= fixing_dates[0]:
+        raise ValueError("The MC backtest must start before the first fixing.")
+    n_fixings = len(fixing_dates)
+    fixing_legs = (np.arange(n_fixings) >= n1_sched).astype(int)
+    payment_date = fixing_dates[-1]
+    data_by_day = dict(tuple(df[df['date'].isin(days)].groupby('date', sort=True)))
+    futures_prices = futures_prices.reindex(columns=contracts).sort_index()
+
+    if pricing == 'mc':
+        log_returns = np.log(futures_prices.where(futures_prices > 0)).diff()
+        normal_draws = np.random.default_rng(42).standard_normal((n_fixings, 8_192))
+        K_put = None
+        fixed_sum = 0.0
+        last_smiles = [None, None]
+
+    cash = 0.0
+    previous_position = np.zeros(2)
+    previous_delta_position = np.zeros(2)
+    prev_day = prev_rate = prev_futures = prev_value = None
+    futures_changes, collar_changes, rows = [], [], []
+
+    if residual:
+        if option_specs is None:
+            option_specs = [(contracts[0], 'Call', 80.0, 0.12)]
+        option_specs = list(option_specs)
+        option_marks = build_hedge_option_marks(df, option_specs)
+        previous_extended_position = np.zeros(2 + len(option_specs))
+        previous_instrument_marks = None
+        extended_cash = 0.0
+        instrument_changes, delta_residuals = [], []
+
+    for day in days:
+        day_data = data_by_day[day]
+        futures_today = futures_prices.reindex([day]).iloc[0].to_numpy(dtype=float)
+        fixing_today = fixing_legs[fixing_dates == day]
+        remaining = fixing_dates > day
+        legs_remaining = fixing_legs[remaining]
+        theta_remaining = (fixing_dates[remaining] - day).days.to_numpy() / 365.0
+        active = np.bincount(legs_remaining, minlength=2) > 0
+
+        held = previous_position != 0
+        delta_held = previous_delta_position != 0
+        required = active | held | delta_held
+        required[fixing_today] = True
+        missing = required & (~np.isfinite(futures_today) | (futures_today <= 0))
+        if missing.any():
+            names = ", ".join(np.asarray(contracts)[missing])
+            raise ValueError(f"Backtest stopped on {day.date()}: missing settlement for {names}.")
+
+        r_val = day_data['sofr_rate'].iloc[0]
+        rate_today = 0.0 if pd.isna(r_val) else float(r_val) / 100.0
+        if pricing == 'mc':
+            for leg in np.flatnonzero(active):
+                smile = get_smile(day_data, contracts[leg])
+                if smile is not None:
+                    last_smiles[leg] = smile
+                if last_smiles[leg] is None:
+                    raise ValueError(f"Missing smile for {contracts[leg]} on {day.date()}.")
+
+            fixed_sum += futures_today[fixing_today].sum()
+            rho_today = estimate_rho_rolling(log_returns, contracts, day)
+            D_today = discount_factor(day_data, day, payment_date)
+            pricing_args = (
+                futures_today, tuple(last_smiles), rho_today,
+                theta_remaining, legs_remaining, fixed_sum,
+                n_fixings, normal_draws, D_today,
+            )
+            call, delta_call = asian_mc(K_call, 'call', *pricing_args)
+            if K_put is None:
+                K_put = brentq(
+                    lambda strike: asian_mc(strike, 'put', *pricing_args)[0] - call,
+                    0.0, K_call,
+                )
+            put, delta_put = asian_mc(K_put, 'put', *pricing_args)
+            collar_val = notional * (put - call)
+            delta_target = -notional * (delta_put - delta_call)
+        else:
+            collar_val = float(greeks.at[day, 'value'])
+            delta_target = -greeks.loc[day, ['delta_1', 'delta_2']].to_numpy(dtype=float)
+            delta_target[~active] = 0.0
+
+        if not np.isfinite(collar_val) or not np.isfinite(delta_target).all():
+            raise ValueError(f"Invalid collar valuation or delta on {day.date()}.")
+
+        collar_pnl = futures_pnl = cash_interest_today = 0.0
+        delta_futures_pnl = 0.0
+        if prev_day is not None:
+            change = futures_today - prev_futures
+            collar_pnl = collar_val - prev_value
+            futures_pnl = previous_position[held] @ change[held]
+            delta_futures_pnl = previous_delta_position[delta_held] @ change[delta_held]
+            year_fraction = (day - prev_day).days / 365.0
+            cash_interest_today = cash * prev_rate * year_fraction
+            futures_changes.append(change)
+            collar_changes.append(collar_pnl)
+
+        if not residual:
+            new_position, n_obs, method = minimum_variance_position(
+                futures_changes, collar_changes, delta_target, active,
+                window=60, min_obs=20,
+            )
+
+        half_spreads = np.full(2, 0.03)
+        for leg, ticker in enumerate(contracts):
+            contract_quotes = day_data.loc[day_data['underlying_ticker'].eq(ticker)]
+            spread = (contract_quotes['underlying_ask'] - contract_quotes['underlying_bid']) / 2
+            valid_spread = spread[np.isfinite(spread) & spread.ge(0)]
+            if not valid_spread.empty:
+                half_spreads[leg] = valid_spread.iloc[0]
+
+        if residual:
+            option_prices = np.full(len(option_specs), np.nan)
+            option_half_spreads = np.zeros(len(option_specs))
+            option_eligible = np.zeros(len(option_specs), dtype=bool)
+            for i, (marks, close_by) in enumerate(option_marks.values()):
+                if day in marks.index:
+                    option_prices[i] = marks.at[day, 'mark']
+                    option_half_spreads[i] = marks.at[day, 'half_spread']
+                    option_eligible[i] = day < close_by
+
+                # Black-76 fallback when an open option lacks a daily market mark
+                if (
+                    not np.isfinite(option_prices[i])
+                    and previous_extended_position[2 + i] != 0
+                ):
+                    ticker, option_type, strike, fallback_spread = option_specs[i]
+                    leg = contracts.index(ticker)
+                    F = futures_today[leg]
+                    expiry = close_by + pd.offsets.BDay(1)
+                    T = (expiry - day).days / 365.0
+                    smile = last_smiles[leg] if pricing == 'mc' else smiles_by_day[day].get(ticker)
+                    if smile is not None and np.isfinite(F) and F > 0 and T > 0:
+                        sigma = read_vol(smile, strike)
+                        if np.isfinite(sigma) and sigma > 0:
+                            option_prices[i] = black_76(
+                                F, strike, sigma, 0, T, option_type.lower(),
+                            )
+                            option_half_spreads[i] = fallback_spread
+
+            instrument_marks = np.r_[futures_today, option_prices]
+            extended_half_spreads = np.r_[half_spreads, option_half_spreads]
+            extended_held = previous_extended_position != 0
+            if not np.isfinite(instrument_marks[extended_held]).all():
+                raise ValueError(f"Missing mark for an open hedge instrument on {day.date()}.")
+
+            extended_hedge_pnl = extended_interest = 0.0
+            pnl_futures = pnl_options = 0.0
+            if prev_day is not None:
+                mark_change = instrument_marks - previous_instrument_marks
+                extended_hedge_pnl = (
+                    previous_extended_position[extended_held] @ mark_change[extended_held]
+                )
+                extended_interest = extended_cash * prev_rate * (day - prev_day).days / 365.0
+                instrument_changes.append(mark_change)
+                delta_residuals.append(collar_pnl + delta_futures_pnl)
+                pnl_futures = previous_extended_position[:2][extended_held[:2]] @ mark_change[:2][extended_held[:2]]
+                pnl_options = previous_extended_position[2:][extended_held[2:]] @ mark_change[2:][extended_held[2:]]
+
+            baseline = np.r_[delta_target, np.zeros(len(option_specs))]
+            eligible = np.r_[active, option_eligible & active.any()]
+            extended_position, extended_n_obs, extended_method = residual_minvar_position(
+                instrument_changes, delta_residuals, baseline, eligible,
+                window=60, min_obs=20, ridge=0.1,
+            )
+            extended_cost = np.abs(extended_position - previous_extended_position) @ extended_half_spreads
+            extended_cash += extended_hedge_pnl + extended_interest - extended_cost
+            extended_pnl = collar_pnl + extended_hedge_pnl + extended_interest - extended_cost
+            trades = extended_position - previous_extended_position
+            target = extended_position
+            result_cash, cost, pnl, interest = extended_cash, extended_cost, extended_pnl, extended_interest
+            n_obs, method = extended_n_obs, extended_method
+            previous_extended_position = extended_position.copy()
+            previous_instrument_marks = instrument_marks.copy()
+        else:
+            trade_cost = np.abs(new_position - previous_position) @ half_spreads
+            cash += futures_pnl + cash_interest_today - trade_cost
+            pnl = collar_pnl + futures_pnl + cash_interest_today - trade_cost
+            trades = new_position - previous_position
+            target = new_position
+            result_cash, cost, interest = cash, trade_cost, cash_interest_today
+            pnl_futures, pnl_options = futures_pnl, 0.0
+            previous_position = new_position
+
+        rows.append({
+            'date': day, 'collar': collar_val, 'cash': result_cash,
+            'portfolio': collar_val + result_cash, 'pnl': pnl,
+            'pnl_collar': collar_pnl, 'pnl_futures': pnl_futures,
+            'pnl_options': pnl_options, 'interest': interest, 'cost': cost,
+            'q_futures': target[0], 'q_futures_2': target[1],
+            'option': ' + '.join(option_marks) if residual and option_marks else 'none',
+            'n_options': target[2] if len(target) > 2 else 0.0,
+            'n_options_2': target[3] if len(target) > 3 else 0.0,
+            'futures_traded': bool(np.any(trades[:2] != 0)),
+            'options_traded': bool(np.any(trades[2:] != 0)),
+            'n_obs': n_obs, 'method': method, 'positions_bbl': target.copy(),
+        })
+        previous_delta_position = delta_target.copy()
+        prev_futures = futures_today.copy()
+        prev_value, prev_day, prev_rate = collar_val, day, rate_today
+
+    result = pd.DataFrame(rows).set_index('date')
+    result.attrs['pricing'] = pricing
+    if pricing == 'mc':
+        result.attrs['K_put'] = K_put
+    return result
+
+
 def run_strategy(strategy, greeks, df, smiles_by_day, futures_prices, contract,
                  band=0.0, hedge_option=('Put', 45.0), hedge_options=None,
                  half_spread_opt=0.12, half_spread_fut=0.03,
@@ -1498,11 +1738,20 @@ def run_strategy(strategy, greeks, df, smiles_by_day, futures_prices, contract,
     ----------
     strategy : str
         `'unhedged'`, `'delta'`, `'delta_gamma'`, `'delta_vega'`,
-        `'delta_gamma_vega'`, or `'static_collar'`.
+        `'delta_gamma_vega'`, `'static_collar'`, `'static_collar_2f'`,
+        `'minimum_variance'`, or `'residual_minvar'`.
     band : float
         Relative rebalancing band (e.g. `0.0`, `0.05`, `0.10`).
     """
     name = strategy.lower().strip()
+
+    if name in ('minimum_variance', 'residual_minvar'):
+        if band != 0.0:
+            raise ValueError("Minimum-variance strategies rebalance daily (band=0).")
+        return backtest_minimum_variance(
+            greeks, df, smiles_by_day, futures_prices, contract,
+            residual=(name == 'residual_minvar'), K_call=K_call, **kwargs,
+        )
 
     if name == 'unhedged':
         v = greeks['value'].astype(float)
@@ -1567,19 +1816,22 @@ def run_strategy(strategy, greeks, df, smiles_by_day, futures_prices, contract,
     raise ValueError(
         f"Unknown strategy '{strategy}'. Choose from: "
         "'unhedged', 'delta', 'delta_gamma', 'delta_vega', 'delta_gamma_vega', "
-        "'static_collar', 'static_collar_2f'."
+        "'static_collar', 'static_collar_2f', 'minimum_variance', 'residual_minvar'."
     )
 
 
 def run_all_strategies(greeks, df, smiles_by_day, futures_prices, contract,
                        hedge_option=('Put', 45.0), half_spread_opt=0.12,
                        half_spread_fut=0.03, K_put=None, K_call=78.0,
-                       bands=(0.0, 0.05, 0.10), strategies=None, tickers=None):
+                       bands=(0.0, 0.05, 0.10), strategies=None, tickers=None,
+                       fixing_dates=None, n1_sched=None, minvar_pricing='mc',
+                       minvar_option_specs=None):
     """Run all hedging strategies simultaneously and return `(results, summary)`.
 
     If `strategies` is None, runs Unhedged, Delta, Delta-Gamma (fixed & auto),
     Delta-Vega (fixed, auto & ATM), Delta-Gamma-Vega, Static Listed Collar + 1-leg Delta,
-    and (when `tickers` and `delta_1`/`delta_2` are provided) Static Listed Collar + 2-leg Delta.
+    Static Listed Collar + 2-leg Delta, and (when `tickers`, `fixing_dates`, and `n1_sched`
+    are provided) Minimum Variance and Residual Minimum Variance.
     """
     if strategies is None:
         opt_label = f"{hedge_option[0]} {hedge_option[1]:g}" if isinstance(hedge_option, tuple) else str(hedge_option)
@@ -1617,6 +1869,13 @@ def run_all_strategies(greeks, df, smiles_by_day, futures_prices, contract,
                 strategies['Static Collar + 2-Leg Delta'] = dict(
                     strategy='static_collar_2f', hedge_ratio=1.0, band=0.0, tickers=tickers
                 )
+        if tickers is not None and fixing_dates is not None and n1_sched is not None:
+            minvar_args = dict(tickers=tickers, fixing_dates=fixing_dates,
+                               n1_sched=n1_sched, pricing=minvar_pricing)
+            strategies['Minimum Variance'] = dict(strategy='minimum_variance', **minvar_args)
+            strategies['Residual Minimum Variance'] = dict(
+                strategy='residual_minvar', option_specs=minvar_option_specs, **minvar_args,
+            )
 
     results = {}
     rows = {}
@@ -1650,7 +1909,7 @@ def run_all_strategies(greeks, df, smiles_by_day, futures_prices, contract,
 
 
 def run_all_datasets(df, datasets, bands=(0.0, 0.05, 0.10), call_moneyness=1.27,
-                     notional=1_000_000, bump=0.01, dvol=0.01):
+                     notional=1_000_000, bump=0.01, dvol=0.01, minvar_pricing='mc'):
     """Run all hedging strategies in a for-loop across multiple shifted-date / contract datasets.
 
     Parameters
@@ -1834,6 +2093,14 @@ def run_all_datasets(df, datasets, bands=(0.0, 0.05, 0.10), call_moneyness=1.27,
         strat_specs['Delta-Gamma-Vega, band 10%'] = dict(strategy='delta_gamma_vega', hedge_options=[hedge_opt, 'atm'], band=0.10)
         strat_specs['Static Collar + Delta'] = dict(strategy='static_collar', hedge_ratio=1.0, band=0.0)
         strat_specs['Static Collar + 2-Leg Delta'] = dict(strategy='static_collar_2f', hedge_ratio=1.0, band=0.0, tickers=tickers)
+
+        minvar_args = dict(tickers=tickers, fixing_dates=fixing_dates,
+                           n1_sched=n1_s, pricing=minvar_pricing, notional=notional)
+        strat_specs['Minimum Variance'] = dict(strategy='minimum_variance', **minvar_args)
+        strat_specs['Residual Minimum Variance'] = dict(
+            strategy='residual_minvar', option_specs=cfg.get('minvar_option_specs'),
+            **minvar_args,
+        )
 
         res, summ = run_all_strategies(
             greeks_ds, sub, smiles_by_day, futures_prices, tickers[0],
@@ -2063,7 +2330,28 @@ def run_full_horizon_backtest(
             half_spread_opt=hs_opt, half_spread_fut=hs_fut, band_fut=0.0,
             tickers=tickers, fixing_dates=fixing_dates, n1=n1_s, unwind_in_fixing=unwind_in_fixing,
         ),
+        'Minimum Variance (full)': backtest_minimum_variance(
+            greeks, sub, smiles_by_day, futures_prices, tickers[0],
+            tickers=tickers, fixing_dates=fixing_dates, n1_sched=n1_s,
+            residual=False, pricing='shared', K_call=K_call, notional=notional,
+        ),
     }
+
+    # Add Residual Minimum Variance (full) using nearest listed round Call strike to K_call
+    call_strikes = q_front[(q_front['option_type'] == 'Call') & (q_front['strike'] % 5 == 0)]['strike'].dropna().unique()
+    if len(call_strikes) == 0:
+        call_strikes = q_front[q_front['option_type'] == 'Call']['strike'].dropna().unique()
+    if len(call_strikes) > 0:
+        mv_call_strike = float(call_strikes[np.argmin(np.abs(call_strikes - K_call))])
+        try:
+            results['Residual Minimum Variance (full)'] = backtest_minimum_variance(
+                greeks, sub, smiles_by_day, futures_prices, tickers[0],
+                tickers=tickers, fixing_dates=fixing_dates, n1_sched=n1_s,
+                residual=True, option_specs=[(tickers[0], 'Call', mv_call_strike, hs_opt)],
+                pricing='shared', K_call=K_call, notional=notional,
+            )
+        except ValueError:
+            pass
 
     summary_rows = {}
     for label, bt in results.items():
