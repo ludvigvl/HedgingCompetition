@@ -1,0 +1,82 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage[top=1.1cm,bottom=1.1cm,left=1.45cm,right=1.45cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage[font=footnotesize,labelfont=bf,textfont=it,skip=3pt]{caption}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{navy}{HTML}{1F4E79}
+\definecolor{boxbg}{HTML}{F4F7FA}
+
+\pagestyle{empty}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{3pt}
+
+\begin{document}
+
+{\centering
+    {\Large\bfseries\color{navy} Out-of-Sample Hedging Results: October 2022 Brent Asian Collar\par}
+    \vspace{2pt}
+    {\small Calibration and Hedging LAB, Computational Finance 2025/2026\par}
+    \vspace{2pt}
+    {\footnotesize Ad\`{e}le Dequeker-Fergon \quad Ludvig Viktor Lindmark \quad C\'{e}lestin Martin \quad Lydia Klouche \quad $\cdot$ \quad December 2026\par}
+}
+
+\vspace{4pt}
+{\color{navy}\hrule height 0.8pt}
+\vspace{6pt}
+
+{\small
+\textbf{\color{navy}Setup and Strategy.}
+We apply the exact submitted hedging code (\texttt{functions.py}, unchanged) to the out-of-sample ICE Brent dataset from 6 April 2021 to 31 October 2022 (408 trading days, $T = 407$ daily P\&L observations). The market maker sells a 1,000,000 bbl zero-cost Asian collar averaging over the 21 business days of October 2022, referencing Dec22 (\texttt{COZ22}, $n_1 = 20$ fixings, 3 to 28 October) and Jan23 (\texttt{COF23}, $n_2 = 1$ fixing, 31 October) under Annex~B. At inception ($f_1 = 58.77$, $f_2 = 58.63\text{ USD/bbl}$), fixing $K_{\mathrm{call}} = 78.00\text{ USD/bbl}$ gives $K_{\mathrm{put}} = 38.4618\text{ USD/bbl}$. Our selected strategy (\textbf{Static Collar + 2-Leg Delta}) holds listed \texttt{COZ22} options (short 1,000,000 bbl Put 40, long 1,000,000 bbl Call 80, unwound linearly over the fixing month) paired with daily two-leg residual delta hedging in \texttt{COZ22} and \texttt{COF23} futures.
+\par}
+
+\vspace{5pt}
+{\centering
+\fcolorbox{navy}{boxbg}{\parbox{0.96\textwidth}{\centering
+    \vspace{2pt}
+    {\footnotesize\bfseries\color{navy} Official Out-of-Sample Ranking Metric (6 April 2021 to 31 October 2022, $T = 407$)}\\[2pt]
+    {\normalsize $\displaystyle \frac{1}{T}\sum_{t=1}^{T}\mathrm{P\&L}_t^2 \;=\; \mathbf{1{,}385{,}942{,}335\text{ USD}^2} \quad \bigl(1.3859 \times 10^{9}\text{ USD}^2,\;\; \mathrm{RMS} = 37{,}228\text{ USD/day}\bigr)$}
+    \vspace{2pt}
+}}\par}
+
+\vspace{6pt}
+{\centering
+\footnotesize
+\setlength{\tabcolsep}{6pt}
+\begin{tabular}{@{}cccccc@{}}
+\toprule
+MSPL ($\text{USD}^2$) & RMS (USD/day) & Pre-fix / Fix (USD/day) & Worst / Best day & Total costs & Final portfolio \\
+\midrule
+\textbf{1,385,942,335} & \textbf{37,228} & 36,878 / 43,460 & $-237.2$ / $+145.7$ kUSD & 636.6 kUSD & $-646.5$ kUSD \\
+\bottomrule
+\end{tabular}\par}
+
+\vspace{7pt}
+{\centering
+    \includegraphics[width=0.86\textwidth]{portfolio_value_test.png}
+    \captionof{figure}{Out-of-sample portfolio value for Static Collar + 2-Leg Delta (6 April 2021 to 31 October 2022).}
+\par}
+
+\vspace{6pt}
+{\centering
+    \includegraphics[width=0.86\textwidth]{squared_daily_pnl_test.png}
+    \captionof{figure}{Squared daily P\&L over $t = 1, \dots, 407$ (7 April 2021 to 31 October 2022) and official mean.}
+\par}
+
+\vspace{6pt}
+{\small
+\textbf{\color{navy}Performance Assessment.}
+Overall, the strategy performs very well out of sample. After paying 466.1 kUSD in opening bid-ask spreads on the listed collar, the portfolio stays tightly bounded between $-1.09$ and $-0.17$ MUSD and closes at $-646.5$ kUSD, even though \texttt{COZ22} futures nearly doubled from 58.23 to 114.19 USD/bbl during the 2022 energy crisis (driving an unhedged short collar to a trough of $-37.11$ MUSD and a final loss of $-15.43$ MUSD). On a typical day, the hedge tracks the Asian collar closely: the median absolute daily P\&L is only \textbf{13.8 kUSD}, close to the in-sample RMS (12.4 kUSD/day), and excluding cumulative transaction costs (636.6 kUSD across 408 futures trades and 17 option trades), the net hedging error over 19 months is just $-10.0$ kUSD.
+
+\vspace{3pt}
+Because the official metric squares daily P\&L, overall performance ($1.386 \times 10^9\text{ USD}^2$; RMS 37.2 kUSD/day) is disproportionately degraded by a handful of extreme crisis days rather than systematic hedging error. As shown in Figure~2, most days remain close to zero, while isolated spikes coincide with major exogenous oil shocks: just two sessions during the late-November 2021 Omicron COVID-19 sell-off (26 and 30 November, worst day $-237.2$ kUSD) account for \textbf{19.2\%} of total MSPL, and the 10 largest days (2.5\% of the sample, concentrated around Omicron and the 2022 Russia--Ukraine energy crisis) explain \textbf{37.7\%}. Under abrupt jumps in price and implied volatility, small residual Asian/European basis and strike differences briefly widen, yet across the full 19-month horizon the strategy still cuts daily P\&L RMS by \textbf{97.5\%} (and MSPL by \textbf{99.94\%}) relative to an unhedged position.
+\par}
+
+\end{document}
